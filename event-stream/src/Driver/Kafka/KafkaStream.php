@@ -74,9 +74,8 @@ class KafkaStream implements StreamInterface
 
                 return $messageId;
             } catch (Throwable $e) {
-                // Hyperf's producer rebuilds its client after a failed send, so a retry resolves
-                // the leader from fresh metadata. Timeouts and unknown errors may already have
-                // been written and propagate immediately.
+                // Retried only when the broker rejected the record, so a resend cannot duplicate it.
+                // Hyperf's producer is rebuilt after a failed send and resolves the new leader.
                 if ($attempt >= $retries || ! RoutingFailure::is($e)) {
                     throw $e;
                 }
@@ -120,8 +119,7 @@ class KafkaStream implements StreamInterface
                 Coroutine::sleep(0.005);
             }
         } catch (Throwable $e) {
-            // Pending handles belong to the consumer being released; acknowledging them on
-            // its replacement would commit offsets it never fetched.
+            // Handles fetched by the released consumer must not be committed on its replacement.
             foreach ($this->pendingMessages as $key => $pending) {
                 if ($pending->getConsumer() === $kafkaConsumer) {
                     unset($this->pendingMessages[$key]);
@@ -146,8 +144,7 @@ class KafkaStream implements StreamInterface
         // fetched — avoiding a busy-loop from triggering another network round-trip.
         // With multiple partitions, a single fetchMessages() call returns records from all partitions
         // at once, allowing processBatch() to process them concurrently.
-        // Reflect on the declaring class: "messages" is private to longlang's Consumer and
-        // therefore not visible through a subclass such as StreamConsumer.
+        // "messages" is private to longlang's Consumer, so the declaring class is required.
         $refProp = new \ReflectionProperty(Consumer::class, 'messages');
         $refProp->setAccessible(true);
         while ([] !== $refProp->getValue($kafkaConsumer)) {
@@ -173,7 +170,7 @@ class KafkaStream implements StreamInterface
             array_flip(array_map(fn (string $id) => $stream . '.' . $id, $ids))
         );
 
-        // Handles dropped by a rebuilt consumer must not build a new one just to ack nothing.
+        // Nothing pending (dropped by a rebuild); skip so no consumer is built.
         if ([] === $pending) {
             return false;
         }
@@ -185,8 +182,7 @@ class KafkaStream implements StreamInterface
             try {
                 $consumer->ack($message);
             } catch (Throwable $e) {
-                // The offset was not committed. Retire the consumer so the next call rebuilds it
-                // from committed offsets and the message is delivered again.
+                // Uncommitted, so the message is redelivered after the rebuild.
                 $this->consumerFactory->release($this->options['pool'] ?? 'default', $this->getConsumerOptions($group, [$stream]));
 
                 throw $e;

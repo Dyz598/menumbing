@@ -47,8 +47,7 @@ class ConsumerFactory
         $consumer = $this->consumers[$cacheKey] ?? null;
         unset($this->consumers[$cacheKey]);
 
-        // The heartbeat timer keeps a consumer alive, so forgetting it without retiring
-        // leaks a timer and its sockets on every failed poll.
+        // The heartbeat timer keeps the instance alive, so retire before dropping it.
         if ($consumer instanceof StreamConsumer) {
             $consumer->retire();
         }

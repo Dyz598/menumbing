@@ -6,12 +6,13 @@ namespace Menumbing\EventStream\Driver\Kafka;
 
 use longlang\phpkafka\Broker;
 use longlang\phpkafka\Consumer\Consumer;
+use longlang\phpkafka\Exception\KafkaErrorException;
+use longlang\phpkafka\Group\CoordinatorType;
 use ReflectionProperty;
 use Throwable;
 
 /**
- * longlang's consumer never refreshes its routing after construction: rejoin() rebuilds
- * fetch routes from the metadata cached at start-up, so a leader change loops forever.
+ * Consumer that re-reads cluster metadata before every rejoin, so fetches follow the current leader.
  */
 class StreamConsumer extends Consumer
 {
@@ -21,8 +22,13 @@ class StreamConsumer extends Consumer
 
     public function rejoin(): void
     {
+        if ($this->retired) {
+            return;
+        }
+
         // The first join runs inside the parent constructor on metadata fetched a moment ago.
         if ($this->joined) {
+            // Stop the heartbeat first: it shares the broker connections the refresh uses.
             $this->stopHeartbeat();
             $this->refreshMetadata();
         }
@@ -32,18 +38,29 @@ class StreamConsumer extends Consumer
     }
 
     /**
-     * Re-discover brokers and topic leaders; the parent rejoin then rebuilds fetch routes.
+     * Re-discover brokers, topic leaders and the group coordinator; the parent rejoin
+     * then rebuilds fetch routes and offset managers against them.
      */
     public function refreshMetadata(): void
     {
         $this->broker->updateBrokers();
 
-        // Broker::updateMetadata() appends instead of replacing and every lookup takes the
-        // first match, so stale entries must be cleared before fetching again.
+        // Both calls append to the topic cache and lookups take the first match, so it is cleared in between.
         (new ReflectionProperty(Broker::class, 'topicsMeta'))->setValue($this->broker, []);
         (new ReflectionProperty(Broker::class, 'metaUpdatedTopics'))->setValue($this->broker, []);
 
         $this->broker->updateMetadata($this->config->getTopic());
+
+        // findCoordinator() also replaces the group manager's copy; this one is private to the parent.
+        (new ReflectionProperty(Consumer::class, 'coordinator'))->setValue(
+            $this,
+            $this->groupManager->findCoordinator(
+                $this->config->getGroupId(),
+                CoordinatorType::GROUP,
+                $this->config->getGroupRetry(),
+                $this->config->getGroupRetrySleep()
+            )
+        );
     }
 
     /**
@@ -65,6 +82,14 @@ class StreamConsumer extends Consumer
         return $this->retired;
     }
 
+    protected function startHeartbeat(): void
+    {
+        // The timer keeps a retired instance alive.
+        if (! $this->retired) {
+            parent::startHeartbeat();
+        }
+    }
+
     protected function heartbeat(): void
     {
         if ($this->retired) {
@@ -77,7 +102,15 @@ class StreamConsumer extends Consumer
             if ($this->retired) {
                 return;
             }
-            throw $e;
+
+            // Connection failures are reported here; KafkaErrorException is left to the timer callback.
+            if ($e instanceof KafkaErrorException) {
+                throw $e;
+            }
+
+            if ($callback = $this->config->getExceptionCallback()) {
+                $callback($e);
+            }
         }
     }
 }

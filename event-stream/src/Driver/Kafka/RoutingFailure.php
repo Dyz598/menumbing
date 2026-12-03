@@ -10,8 +10,7 @@ use longlang\phpkafka\Protocol\ErrorCode;
 use Throwable;
 
 /**
- * Recognizes failures that mean the client's cached cluster routing is stale:
- * a partition leader moved or the broker list changed underneath the client.
+ * Failures that mean the client's cached routing is stale: a leader moved or the broker list changed.
  */
 final class RoutingFailure
 {
