@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Menumbing\EventStream\Driver\Kafka;
 
 use Generator;
+use Hyperf\Contract\StdoutLoggerInterface;
 use Hyperf\Kafka\Producer;
 use Hyperf\Kafka\ProducerManager;
 use longlang\phpkafka\Consumer\ConsumeMessage;
@@ -47,6 +48,7 @@ class KafkaStream implements StreamInterface
         protected Serializer $serializer,
         protected ?IdProviderInterface $id = null,
         protected array $options = [],
+        protected ?StdoutLoggerInterface $logger = null,
     ) {
         $this->producer = $producerManager->getProducer($this->options['pool'] ?? 'default');
         $this->id = $this->id ?? new DefaultKafkaId();
@@ -61,14 +63,36 @@ class KafkaStream implements StreamInterface
     {
         $stream = $message->stream;
         $messageId = $message->id ?? $this->id->newId();
+        $value = $this->serializer->serialize($message, $this->options['serialize_format']);
 
-        $this->producer->send(
-            $stream,
-            $this->serializer->serialize($message, $this->options['serialize_format']),
-            $messageId
-        );
+        $retries = (int) ($this->options['publish_retry'] ?? 2);
+        $sleep = (float) ($this->options['publish_retry_sleep'] ?? 0.1);
 
-        return $messageId;
+        for ($attempt = 0; ; ++$attempt) {
+            try {
+                $this->producer->send($stream, $value, $messageId);
+
+                return $messageId;
+            } catch (Throwable $e) {
+                // Hyperf's producer rebuilds its client after a failed send, so a retry resolves
+                // the leader from fresh metadata. Timeouts and unknown errors may already have
+                // been written and propagate immediately.
+                if ($attempt >= $retries || ! RoutingFailure::is($e)) {
+                    throw $e;
+                }
+                $this->logger?->warning(sprintf(
+                    'EventStream [Publish retried] stream=%s message_id=%s attempt=%d/%d error=%s',
+                    $stream,
+                    $messageId,
+                    $attempt + 1,
+                    $retries,
+                    $e->getMessage()
+                ));
+                if ($sleep > 0) {
+                    Coroutine::sleep($sleep * (2 ** $attempt));
+                }
+            }
+        }
     }
 
     public function subscribe(string $consumer, string $group, array $streams): Generator
@@ -96,6 +120,13 @@ class KafkaStream implements StreamInterface
                 Coroutine::sleep(0.005);
             }
         } catch (Throwable $e) {
+            // Pending handles belong to the consumer being released; acknowledging them on
+            // its replacement would commit offsets it never fetched.
+            foreach ($this->pendingMessages as $key => $pending) {
+                if ($pending->getConsumer() === $kafkaConsumer) {
+                    unset($this->pendingMessages[$key]);
+                }
+            }
             $this->consumerFactory->release($poolName, $consumerOptions);
 
             throw $e;
@@ -115,7 +146,9 @@ class KafkaStream implements StreamInterface
         // fetched — avoiding a busy-loop from triggering another network round-trip.
         // With multiple partitions, a single fetchMessages() call returns records from all partitions
         // at once, allowing processBatch() to process them concurrently.
-        $refProp = new \ReflectionProperty($kafkaConsumer, 'messages');
+        // Reflect on the declaring class: "messages" is private to longlang's Consumer and
+        // therefore not visible through a subclass such as StreamConsumer.
+        $refProp = new \ReflectionProperty(Consumer::class, 'messages');
         $refProp->setAccessible(true);
         while ([] !== $refProp->getValue($kafkaConsumer)) {
             $message = $kafkaConsumer->consume();
@@ -135,16 +168,31 @@ class KafkaStream implements StreamInterface
 
     public function ack(string $group, string $stream, array $ids): bool
     {
+        $pending = array_intersect_key(
+            $this->pendingMessages,
+            array_flip(array_map(fn (string $id) => $stream . '.' . $id, $ids))
+        );
+
+        // Handles dropped by a rebuilt consumer must not build a new one just to ack nothing.
+        if ([] === $pending) {
+            return false;
+        }
+
         $consumer = $this->getConsumer($group, [$stream]);
         $count = 0;
 
-        foreach ($ids as $id) {
-            $key = $stream.'.'.$id;
-            if (null !== $message = $this->pendingMessages[$key] ?? null) {
+        foreach ($pending as $key => $message) {
+            try {
                 $consumer->ack($message);
-                unset($this->pendingMessages[$key]);
-                ++$count;
+            } catch (Throwable $e) {
+                // The offset was not committed. Retire the consumer so the next call rebuilds it
+                // from committed offsets and the message is delivered again.
+                $this->consumerFactory->release($this->options['pool'] ?? 'default', $this->getConsumerOptions($group, [$stream]));
+
+                throw $e;
             }
+            unset($this->pendingMessages[$key]);
+            ++$count;
         }
 
         return count($ids) === $count;

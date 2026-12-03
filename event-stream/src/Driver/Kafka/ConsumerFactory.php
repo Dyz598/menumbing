@@ -34,7 +34,7 @@ class ConsumerFactory
             return $consumer;
         }
 
-        $consumer = new Consumer($this->getConfig($poolName, $options));
+        $consumer = new StreamConsumer($this->getConfig($poolName, $options));
 
         $this->consumers[$cacheKey] = $consumer;
 
@@ -43,7 +43,15 @@ class ConsumerFactory
 
     public function release(string $poolName, array $options): void
     {
-        unset($this->consumers[$this->getCacheKey($poolName, $options)]);
+        $cacheKey = $this->getCacheKey($poolName, $options);
+        $consumer = $this->consumers[$cacheKey] ?? null;
+        unset($this->consumers[$cacheKey]);
+
+        // The heartbeat timer keeps a consumer alive, so forgetting it without retiring
+        // leaks a timer and its sockets on every failed poll.
+        if ($consumer instanceof StreamConsumer) {
+            $consumer->retire();
+        }
     }
 
     protected function getConfig(string $poolName, array $options): ConsumerConfig

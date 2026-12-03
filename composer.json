@@ -6,6 +6,7 @@
     "autoload": {
         "psr-4": {
             "Menumbing\\Contract\\": "contract",
+            "Menumbing\\EventStream\\": "event-stream/src",
             "Menumbing\\HttpClient\\": "http-client/src",
             "Menumbing\\Orm\\": "orm/src",
             "Menumbing\\Resource\\": "resource/src",

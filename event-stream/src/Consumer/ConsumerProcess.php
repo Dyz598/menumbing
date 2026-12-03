@@ -14,6 +14,7 @@ use Hyperf\Process\AbstractProcess;
 use Hyperf\Process\ProcessManager;
 use Menumbing\Contract\EventStream\StreamInterface;
 use Menumbing\Contract\EventStream\StreamMessage;
+use Menumbing\EventStream\Driver\Kafka\RoutingFailure;
 use Menumbing\EventStream\Enum\Result;
 use Menumbing\EventStream\Event\AfterConsume;
 use Menumbing\EventStream\Event\BeforeConsume;
@@ -209,13 +210,20 @@ abstract class ConsumerProcess extends AbstractProcess
         }
 
         if (!is_a($e, 'longlang\\phpkafka\\Exception\\KafkaErrorException')) {
-            return false;
+            // The Kafka driver fails locally with "Not found brokerId <id>" once its cached
+            // broker list no longer matches the cluster; the consumer is rebuilt on the next poll.
+            return RoutingFailure::is($e);
         }
 
         return in_array($e->getCode(), $this->config->get('event_stream.consumer.recoverable_subscribe_error_codes', [
+            3, // UNKNOWN_TOPIC_OR_PARTITION
+            5, // LEADER_NOT_AVAILABLE
+            6, // NOT_LEADER_OR_FOLLOWER
+            9, // REPLICA_NOT_AVAILABLE
             14, // COORDINATOR_LOAD_IN_PROGRESS
             15, // COORDINATOR_NOT_AVAILABLE
             16, // NOT_COORDINATOR
+            22, // ILLEGAL_GENERATION
             25, // UNKNOWN_MEMBER_ID
             27, // REBALANCE_IN_PROGRESS
             82, // FENCED_INSTANCE_ID

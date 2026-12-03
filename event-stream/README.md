@@ -65,6 +65,23 @@ return [
 ];
 ```
 
+### Kafka driver
+
+The Kafka driver recovers on its own when Redpanda or Kafka moves partition leaders or changes the broker list.
+
+- Consuming: every group rejoin re-fetches brokers and topic metadata first, so fetches follow the current leader. When the client's cached broker list no longer contains a leader (`Not found brokerId <id>`), the consumer is retired (heartbeat timer and sockets released, group membership kept) and rebuilt on the next poll from fresh metadata.
+- Publishing: a record rejected with a routing error (codes 3, 5, 6, 9 or a broker lookup failure) is resent up to `publish_retry` times, waiting `publish_retry_sleep` seconds (doubling per attempt). Failures with an uncertain outcome, such as timeouts, propagate immediately.
+
+```php
+'options' => [
+    'pool'                => 'event-stream',
+    'publish_retry'       => 2,
+    'publish_retry_sleep' => 0.1,
+],
+```
+
+Set `consumer.suppress_recoverable_subscribe_errors` to `true` to stop logging these transient failures as errors.
+
 ## Usage
 
 ### Producing Events
